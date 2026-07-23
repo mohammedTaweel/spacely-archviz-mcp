@@ -1,0 +1,9 @@
+# Copy to .dev.vars for local development with `npm run dev`.
+# NEVER commit .dev.vars (it is gitignored).
+
+# Required: your Spacely AI Business API key
+SPACELY_API_KEY=your-spacely-api-key
+
+# Optional: shared secret. When set, /mcp and /sse require a matching
+# `x-auth-token` request header.
+AUTH_TOKEN=
