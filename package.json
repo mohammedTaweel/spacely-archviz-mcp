@@ -1,10 +1,12 @@
 {
 	"name": "spacely-archviz-mcp",
-	"version": "1.0.0",
+	"version": "0.0.0",
 	"private": true,
 	"scripts": {
 		"deploy": "wrangler deploy",
 		"dev": "wrangler dev",
+		"format": "oxfmt --write .",
+		"lint:fix": "oxlint --fix",
 		"start": "wrangler dev",
 		"cf-typegen": "wrangler types",
 		"type-check": "tsc --noEmit"
@@ -14,6 +16,8 @@
 		"zod": "^4.4.3"
 	},
 	"devDependencies": {
+		"oxfmt": "^0.56.0",
+		"oxlint": "^1.71.0",
 		"typescript": "6.0.3",
 		"wrangler": "^4.105.0"
 	}

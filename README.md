@@ -1,55 +1,51 @@
-# Spacely ArchViz MCP
+# Building a Remote MCP Server on Cloudflare (Without Auth)
 
-A remote [MCP](https://modelcontextprotocol.io) server on Cloudflare Workers that wraps the
-[Spacely AI Business API](https://github.com/spacely-ai/spacely-ai-business-api) for
-architectural visualization: creative renders, style transfer, auto furnishing, room
-clearing, and prompt-based magic edits.
+This example allows you to deploy a remote MCP server that doesn't require authentication on Cloudflare Workers.
 
-Built on the Cloudflare [`agents`](https://npmjs.com/package/agents) SDK (`McpAgent`) with
-the streamable HTTP transport at `/mcp` (plus legacy SSE at `/sse`).
+## Get started:
 
-## Tools
+[![Deploy to Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/ai/tree/main/demos/remote-mcp-authless)
 
-| Tool | Spacely endpoint | Description |
-| --- | --- | --- |
-| `creative_render` | `POST /creative-render` | Creative renders for residential/commercial/exterior/event spaces |
-| `style_transfer` | `POST /style-transfer` | Restyle an image using a reference image |
-| `auto_furnish` | `POST /auto-furnish` | Furnish an empty room photo |
-| `clear_room` | `POST /clear-room` | Remove all furniture/decor from a photo |
-| `magic_edit` | `POST /magic-edit` | Natural-language image edits ("add plant") |
-| `get_generation` | `GET /<generationId>` | Poll async generation results |
-| `list_presets` | (public JSON) | List valid spaces, styles, and options |
+This will deploy your MCP server to a URL like: `remote-mcp-server-authless.<your-account>.workers.dev/mcp`
 
-All generation tools accept `mode: "sync" | "async"` (default `sync`). Async responses
-return a `generationId` to poll with `get_generation`, and optionally accept a
-`webhookUrl`.
+Alternatively, you can use the command line below to get the remote MCP Server created on your local machine:
 
-## Deploy
-
-```sh
-npm install
-npx wrangler login
-npx wrangler secret put SPACELY_API_KEY   # required
-npx wrangler secret put AUTH_TOKEN        # optional shared secret
-npm run deploy
+```bash
+npm create cloudflare@latest -- my-mcp-server --template=cloudflare/ai/demos/remote-mcp-authless
 ```
 
-When `AUTH_TOKEN` is set, requests to `/mcp` and `/sse` must include a matching
-`x-auth-token` header.
+## Customizing your MCP Server
 
-## Connect from claude.ai
+To add your own [tools](https://developers.cloudflare.com/agents/model-context-protocol/tools/) to the MCP server, define each tool inside the `init()` method of `src/index.ts` using `this.server.tool(...)`.
 
-Settings → **Connectors** → **Add custom connector**, then paste
-`https://spacely-archviz-mcp.<your-subdomain>.workers.dev/mcp`.
+## Connect to Cloudflare AI Playground
 
-## Local development
+You can connect to your MCP server from the Cloudflare AI Playground, which is a remote MCP client:
 
-```sh
-cp .dev.vars.example .dev.vars   # then fill in SPACELY_API_KEY
-npm run dev                      # serves http://localhost:8787/mcp
+1. Go to https://playground.ai.cloudflare.com/
+2. Enter your deployed MCP server URL (`remote-mcp-server-authless.<your-account>.workers.dev/mcp`)
+3. You can now use your MCP tools directly from the playground!
+
+## Connect Claude Desktop to your MCP server
+
+You can also connect to your remote MCP server from local MCP clients, by using the [mcp-remote proxy](https://www.npmjs.com/package/mcp-remote).
+
+To connect to your MCP server from Claude Desktop, follow [Anthropic's Quickstart](https://modelcontextprotocol.io/quickstart/user) and within Claude Desktop go to Settings > Developer > Edit Config.
+
+Update with this configuration:
+
+```json
+{
+	"mcpServers": {
+		"calculator": {
+			"command": "npx",
+			"args": [
+				"mcp-remote",
+				"http://localhost:8787/mcp" // or remote-mcp-server-authless.your-account.workers.dev/mcp
+			]
+		}
+	}
+}
 ```
 
-`npm run type-check` type-checks; `npm run cf-typegen` regenerates
-`worker-configuration.d.ts` (secrets are declared separately in `src/env.d.ts`).
-
-Never commit `.dev.vars` — it is gitignored.
+Restart Claude and you should see the tools become available.

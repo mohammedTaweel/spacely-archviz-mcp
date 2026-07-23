@@ -2,419 +2,401 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpAgent } from "agents/mcp";
 import { z } from "zod";
 
-const SERVER_NAME = "Spacely ArchViz MCP";
-const SERVER_VERSION = "1.0.0";
+/**
+ * Spacely ArchViz MCP — remote MCP server exposing the Spacely AI Business API
+ * (creative render, auto furnish, magic edit, clear room, style transfer)
+ * as Claude tools. Docs: https://github.com/spacely-ai/spacely-ai-business-api
+ */
 
-// Spacely AI Business API — https://github.com/spacely-ai/spacely-ai-business-api
-const SPACELY_BASE_URL = "https://business-api.spacely.ai/api/generations";
+const SPACELY_BASE = "https://business-api.spacely.ai/api/generations";
 const PRESETS_URL =
 	"https://storage.googleapis.com/spacely-public-assets/presets/business-api-presets-latest.json";
 
-interface SpacelyResult {
-	ok: boolean;
-	status: number;
-	data: unknown;
+// ---------- helpers ----------
+
+/** Convert common share links (Google Drive / Dropbox) into direct-download URLs. */
+function normalizeImageUrl(raw: string): string {
+	const url = raw.trim();
+	// Google Drive: /file/d/<id>/view  or  open?id=<id>
+	const driveFile = url.match(/drive\.google\.com\/file\/d\/([\w-]+)/);
+	if (driveFile) return `https://drive.google.com/uc?export=download&id=${driveFile[1]}`;
+	const driveOpen = url.match(/drive\.google\.com\/(?:open|uc)\?[^#]*id=([\w-]+)/);
+	if (driveOpen) return `https://drive.google.com/uc?export=download&id=${driveOpen[1]}`;
+	// Dropbox: force direct download
+	if (/dropbox\.com/.test(url)) {
+		const u = new URL(url);
+		u.searchParams.set("dl", "1");
+		return u.toString();
+	}
+	return url;
 }
 
-async function spacelyFetch(
-	apiKey: string | undefined,
+interface SpacelyResponse {
+	generationId?: string;
+	status?: string;
+	outputs?: string[];
+	message?: string;
+	percentage?: number;
+	error?: { code?: string; message?: string | string[] };
+	[k: string]: unknown;
+}
+
+async function callSpacely(
+	env: Env,
 	path: string,
-	body?: unknown,
-): Promise<SpacelyResult> {
-	if (!apiKey) {
-		return {
-			ok: false,
-			status: 0,
-			data: {
-				error:
-					"SPACELY_API_KEY is not configured on this server. Deploy it with: wrangler secret put SPACELY_API_KEY",
-			},
-		};
-	}
-	const res = await fetch(`${SPACELY_BASE_URL}${path}`, {
-		method: body === undefined ? "GET" : "POST",
+	body: Record<string, unknown> | null,
+	method: "POST" | "GET" = "POST",
+): Promise<SpacelyResponse> {
+	const res = await fetch(`${SPACELY_BASE}${path}`, {
+		method,
 		headers: {
-			"x-api-key": apiKey,
-			...(body === undefined ? {} : { "content-type": "application/json" }),
+			"x-api-key": env.SPACELY_API_KEY,
+			...(body ? { "Content-Type": "application/json" } : {}),
 		},
-		body: body === undefined ? undefined : JSON.stringify(body),
+		...(body ? { body: JSON.stringify(body) } : {}),
 	});
-	const text = await res.text();
-	let data: unknown;
+	let data: SpacelyResponse;
 	try {
-		data = JSON.parse(text);
+		data = (await res.json()) as SpacelyResponse;
 	} catch {
-		data = text;
+		throw new Error(`Spacely API returned non-JSON (HTTP ${res.status}).`);
 	}
-	return { ok: res.ok, status: res.status, data };
+	if (!res.ok || data.error) {
+		const msg = data.error
+			? `${data.error.code ?? "error"}: ${
+					Array.isArray(data.error.message) ? data.error.message.join("; ") : data.error.message
+				}`
+			: `HTTP ${res.status}`;
+		throw new Error(`Spacely API error — ${msg}`);
+	}
+	return data;
 }
 
-function asToolResult(result: SpacelyResult) {
-	if (result.ok) {
-		return {
-			content: [
-				{ type: "text" as const, text: JSON.stringify(result.data, null, 2) },
-			],
-		};
+function formatResult(data: SpacelyResponse): string {
+	const lines: string[] = [];
+	lines.push(`status: ${data.status ?? "unknown"} (${data.percentage ?? "?"}%)`);
+	if (data.generationId) lines.push(`generationId: ${data.generationId}`);
+	const outputs = data.outputs ?? [];
+	if (outputs.length) {
+		lines.push(`outputs (${outputs.length}):`);
+		outputs.forEach((u, i) => {
+			lines.push(`${i + 1}. ${u}`);
+			lines.push(`![render_${i + 1}](${u})`);
+		});
+	} else if (data.status !== "succeeded") {
+		lines.push(
+			"No outputs yet. Poll with the spacely_get_generation tool using the generationId above.",
+		);
 	}
+	return lines.join("\n");
+}
+
+function ok(text: string) {
+	return { content: [{ type: "text" as const, text }] };
+}
+
+function fail(e: unknown) {
 	return {
-		content: [
-			{
-				type: "text" as const,
-				text: JSON.stringify(
-					{ httpStatus: result.status, response: result.data },
-					null,
-					2,
-				),
-			},
-		],
+		content: [{ type: "text" as const, text: e instanceof Error ? e.message : String(e) }],
 		isError: true,
 	};
 }
 
-// Shared input fields, matching the Business API README.
-const modeField = z
-	.enum(["sync", "async"])
-	.default("sync")
-	.describe(
-		"sync waits for the render and returns output image URLs directly; async returns a generationId immediately (fetch the result later with get_generation).",
-	);
-const inputImageField = z
-	.string()
-	.describe("Publicly accessible URL of the input image.");
-const speedModeField = z
-	.string()
-	.optional()
-	.describe('Processing speed mode, e.g. "fast" or "standard".');
-const variationsField = z
-	.number()
-	.int()
-	.positive()
-	.optional()
-	.describe("Number of variations to generate.");
-const webhookUrlField = z
-	.string()
-	.optional()
-	.describe(
-		"Async mode only: URL that receives a POST callback with the final result when processing finishes.",
-	);
+// ---------- presets cache ----------
 
-export class SpacelyArchVizMCP extends McpAgent<Env> {
-	server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+let presetsCache: { at: number; data: unknown } | null = null;
+
+async function getPresets(): Promise<unknown> {
+	const TTL = 10 * 60 * 1000;
+	if (presetsCache && Date.now() - presetsCache.at < TTL) return presetsCache.data;
+	const res = await fetch(PRESETS_URL);
+	if (!res.ok) throw new Error(`Failed to fetch presets (HTTP ${res.status}).`);
+	const data = (await res.json()) as unknown;
+	presetsCache = { at: Date.now(), data };
+	return data;
+}
+
+function summarize(value: unknown, depth = 0): string {
+	const CAP = 40;
+	if (Array.isArray(value)) {
+		const items = value.slice(0, CAP).map((v) => {
+			if (v && typeof v === "object") {
+				const o = v as Record<string, unknown>;
+				return String(o.id ?? o.value ?? o.name ?? JSON.stringify(o).slice(0, 60));
+			}
+			return String(v);
+		});
+		const more = value.length > CAP ? ` …(+${value.length - CAP} more)` : "";
+		return items.join(", ") + more;
+	}
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value as Record<string, unknown>);
+		return entries
+			.map(([k, v]) => {
+				if (depth >= 1) return `${k}: ${Array.isArray(v) ? `[${v.length} items]` : typeof v}`;
+				return `## ${k}\n${summarize(v, depth + 1)}`;
+			})
+			.join("\n");
+	}
+	return String(value);
+}
+
+function dig(obj: unknown, path: string): unknown {
+	return path
+		.split(".")
+		.filter(Boolean)
+		.reduce<unknown>((acc, key) => {
+			if (acc && typeof acc === "object") return (acc as Record<string, unknown>)[key];
+			return undefined;
+		}, obj);
+}
+
+// ---------- MCP agent ----------
+
+export class SpacelyMCP extends McpAgent<Env> {
+	server = new McpServer({
+		name: "Spacely ArchViz",
+		version: "1.0.0",
+	});
 
 	async init() {
+		const env = this.env;
+
 		this.server.registerTool(
-			"creative_render",
+			"spacely_creative_render",
 			{
-				title: "Creative Render",
+				title: "Creative render (interior / exterior)",
 				description:
-					"Generate creative architectural renders from an input image for residential, commercial, exterior, or event spaces in a chosen style.",
+					"Generate photorealistic architectural renders from an input image (photo, sketch, or 3D screenshot). Supports residential interiors, commercial spaces, exteriors, and event spaces. Use spacely_list_presets to discover valid space/style values. Input image must be a publicly accessible URL (Google Drive share links are auto-converted).",
 				inputSchema: {
-					mode: modeField,
-					type: z
-						.string()
-						.describe(
-							'Space type: "residential", "commercial", "exterior", or "event".',
-						),
-					inputImage: inputImageField,
+					input_image_url: z.string().describe("Public URL of the input image"),
+					space_type: z
+						.enum(["residential", "commercial", "exterior", "event"])
+						.default("residential")
+						.describe("Space category"),
 					space: z
 						.string()
-						.describe(
-							'Space name, e.g. "living_room", "bedroom", "exterior_home" (see list_presets for valid values).',
-						),
-					style: z
-						.string()
-						.describe(
-							'Design style, e.g. "modern", "classic" (see list_presets for valid values).',
-						),
-					spacePrompt: z
-						.string()
-						.optional()
-						.describe("Additional free-text prompt for the space."),
-					stylePrompt: z
-						.string()
-						.optional()
-						.describe("Additional free-text prompt for the style."),
-					lighting: z
-						.string()
-						.optional()
-						.describe('Lighting preference, e.g. "daylight".'),
-					color: z
-						.string()
-						.optional()
-						.describe('Color preference, e.g. "palette_1".'),
-					creativityLevel: z
-						.string()
-						.optional()
-						.describe(
-							'How faithful to stay to the input image: "precise", "balanced", or "creative". Defaults to "precise".',
-						),
-					variations: variationsField,
-					speedMode: speedModeField,
-					webhookUrl: webhookUrlField,
+						.describe("Space preset, e.g. living_room, bedroom, exterior_home"),
+					style: z.string().describe("Style preset, e.g. modern, classic, scandinavian"),
+					space_prompt: z.string().optional().describe("Extra instructions about the space"),
+					style_prompt: z.string().optional().describe("Extra instructions about the style"),
+					creativity_level: z
+						.enum(["precise", "balanced", "creative"])
+						.default("precise")
+						.describe("precise keeps the original geometry; creative allows bigger changes"),
+					variations: z.number().int().min(1).max(4).default(2),
+					lighting: z.string().optional().describe("Lighting preset (see presets)"),
+					color: z.string().optional().describe("Color preset (see presets)"),
+					wait_for_result: z
+						.boolean()
+						.default(true)
+						.describe("true = wait for images (sync); false = return generationId immediately"),
 				},
 			},
-			async ({
-				mode,
-				type,
-				inputImage,
-				space,
-				style,
-				spacePrompt,
-				stylePrompt,
-				lighting,
-				color,
-				creativityLevel,
-				variations,
-				speedMode,
-				webhookUrl,
-			}) => {
-				const body: Record<string, unknown> = {
-					mode,
-					type,
-					inputImage,
-					space,
-					style,
-					settings: { creativityLevel: creativityLevel ?? "precise" },
-				};
-				if (spacePrompt !== undefined) body.spacePrompt = spacePrompt;
-				// The Business API documents this creative-render field as "stypePrompt" (sic).
-				if (stylePrompt !== undefined) body.stypePrompt = stylePrompt;
-				if (lighting !== undefined || color !== undefined) {
-					body.options = { lighting: lighting ?? "", color: color ?? "" };
+			async (a) => {
+				try {
+					const data = await callSpacely(env, "/creative-render", {
+						mode: a.wait_for_result ? "sync" : "async",
+						type: a.space_type,
+						inputImage: normalizeImageUrl(a.input_image_url),
+						space: a.space,
+						style: a.style,
+						spacePrompt: a.space_prompt ?? "",
+						stypePrompt: a.style_prompt ?? "", // sic — field name per Spacely docs
+						options: { lighting: a.lighting ?? "", color: a.color ?? "" },
+						settings: { creativityLevel: a.creativity_level },
+						variations: a.variations,
+						speedMode: "standard",
+					});
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
 				}
-				if (variations !== undefined) body.variations = variations;
-				if (speedMode !== undefined) body.speedMode = speedMode;
-				if (webhookUrl !== undefined) body.webhookUrl = webhookUrl;
-				return asToolResult(
-					await spacelyFetch(this.env.SPACELY_API_KEY, "/creative-render", body),
-				);
 			},
 		);
 
 		this.server.registerTool(
-			"style_transfer",
+			"spacely_auto_furnish",
 			{
-				title: "Style Transfer",
+				title: "Auto-furnish an empty room",
 				description:
-					"Re-render an input image in the visual style of a reference image.",
+					"Detect the layout of an empty/unfurnished room photo and generate fully furnished renders in a chosen style.",
 				inputSchema: {
-					mode: modeField,
-					inputImage: inputImageField,
-					styleReference: z
-						.string()
-						.describe("Publicly accessible URL of the style reference image."),
-					speedMode: speedModeField,
-					webhookUrl: webhookUrlField,
+					input_image_url: z.string().describe("Public URL of the empty-room image"),
+					space: z.string().describe("Space preset, e.g. living_room, bedroom"),
+					style: z.string().describe("Style preset, e.g. modern, classic"),
+					space_prompt: z.string().optional(),
+					style_prompt: z.string().optional(),
+					variations: z.number().int().min(1).max(4).default(2),
+					wait_for_result: z.boolean().default(true),
 				},
 			},
-			async ({ mode, inputImage, styleReference, speedMode, webhookUrl }) => {
-				const body: Record<string, unknown> = { mode, inputImage, styleReference };
-				if (speedMode !== undefined) body.speedMode = speedMode;
-				if (webhookUrl !== undefined) body.webhookUrl = webhookUrl;
-				return asToolResult(
-					await spacelyFetch(this.env.SPACELY_API_KEY, "/style-transfer", body),
-				);
-			},
-		);
-
-		this.server.registerTool(
-			"auto_furnish",
-			{
-				title: "Auto Furnish",
-				description:
-					"Automatically furnish an empty or unfurnished room photo with furniture and decor in a chosen style.",
-				inputSchema: {
-					mode: modeField,
-					inputImage: inputImageField,
-					space: z
-						.string()
-						.describe(
-							'Space name, e.g. "living_room", "bedroom" (see list_presets for valid values).',
-						),
-					style: z
-						.string()
-						.describe(
-							'Design style, e.g. "modern", "classic" (see list_presets for valid values).',
-						),
-					spacePrompt: z
-						.string()
-						.optional()
-						.describe("Additional free-text prompt for the space."),
-					stylePrompt: z
-						.string()
-						.optional()
-						.describe("Additional free-text prompt for the style."),
-					variations: variationsField,
-					speedMode: speedModeField,
-					webhookUrl: webhookUrlField,
-				},
-			},
-			async ({
-				mode,
-				inputImage,
-				space,
-				style,
-				spacePrompt,
-				stylePrompt,
-				variations,
-				speedMode,
-				webhookUrl,
-			}) => {
-				const body: Record<string, unknown> = { mode, inputImage, space, style };
-				if (spacePrompt !== undefined) body.spacePrompt = spacePrompt;
-				if (stylePrompt !== undefined) body.stylePrompt = stylePrompt;
-				if (variations !== undefined) body.variations = variations;
-				if (speedMode !== undefined) body.speedMode = speedMode;
-				if (webhookUrl !== undefined) body.webhookUrl = webhookUrl;
-				return asToolResult(
-					await spacelyFetch(this.env.SPACELY_API_KEY, "/auto-furnish", body),
-				);
-			},
-		);
-
-		this.server.registerTool(
-			"clear_room",
-			{
-				title: "Clear Room (Empty the Room)",
-				description:
-					"Remove all furniture and decor from a room photo, producing a render of the empty space.",
-				inputSchema: {
-					mode: modeField,
-					inputImage: inputImageField,
-					webhookUrl: webhookUrlField,
-				},
-			},
-			async ({ mode, inputImage, webhookUrl }) => {
-				const body: Record<string, unknown> = { mode, inputImage };
-				if (webhookUrl !== undefined) body.webhookUrl = webhookUrl;
-				return asToolResult(
-					await spacelyFetch(this.env.SPACELY_API_KEY, "/clear-room", body),
-				);
-			},
-		);
-
-		this.server.registerTool(
-			"magic_edit",
-			{
-				title: "Magic Edit",
-				description:
-					'Make targeted edits to a room photo using a natural-language prompt (e.g. "add tv", "remove the rug").',
-				inputSchema: {
-					mode: modeField,
-					inputImage: inputImageField,
-					prompt: z
-						.string()
-						.describe('Description of the edit to apply, e.g. "add plant".'),
-					webhookUrl: webhookUrlField,
-				},
-			},
-			async ({ mode, inputImage, prompt, webhookUrl }) => {
-				const body: Record<string, unknown> = { mode, inputImage, prompt };
-				if (webhookUrl !== undefined) body.webhookUrl = webhookUrl;
-				return asToolResult(
-					await spacelyFetch(this.env.SPACELY_API_KEY, "/magic-edit", body),
-				);
-			},
-		);
-
-		this.server.registerTool(
-			"get_generation",
-			{
-				title: "Get Generation Result",
-				description:
-					"Fetch the status and outputs of a generation by its generationId (poll until status is \"succeeded\", then read the outputs array).",
-				inputSchema: {
-					generationId: z
-						.string()
-						.min(1)
-						.describe("The generationId returned by a generation tool."),
-				},
-			},
-			async ({ generationId }) => {
-				return asToolResult(
-					await spacelyFetch(
-						this.env.SPACELY_API_KEY,
-						`/${encodeURIComponent(generationId)}`,
-					),
-				);
-			},
-		);
-
-		this.server.registerTool(
-			"list_presets",
-			{
-				title: "List Presets & Configurations",
-				description:
-					"Fetch the current Spacely presets JSON: supported styles, spaces, options, and preset configurations. Free to call (no credits used).",
-				inputSchema: {},
-			},
-			async () => {
-				const res = await fetch(PRESETS_URL);
-				const text = await res.text();
-				if (!res.ok) {
-					return {
-						content: [
-							{
-								type: "text" as const,
-								text: JSON.stringify({ httpStatus: res.status, response: text }),
-							},
-						],
-						isError: true,
-					};
+			async (a) => {
+				try {
+					const data = await callSpacely(env, "/auto-furnish", {
+						mode: a.wait_for_result ? "sync" : "async",
+						inputImage: normalizeImageUrl(a.input_image_url),
+						space: a.space,
+						style: a.style,
+						spacePrompt: a.space_prompt ?? "",
+						stylePrompt: a.style_prompt ?? "",
+						variations: a.variations,
+						speedMode: "standard",
+					});
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
 				}
-				return { content: [{ type: "text" as const, text }] };
+			},
+		);
+
+		this.server.registerTool(
+			"spacely_magic_edit",
+			{
+				title: "Magic edit (natural-language image edit)",
+				description:
+					"Apply a targeted natural-language edit to a room/exterior photo, e.g. 'add a TV', 'remove the rug', 'change the sofa to leather'.",
+				inputSchema: {
+					input_image_url: z.string().describe("Public URL of the image to edit"),
+					prompt: z.string().describe("The edit to apply, in plain language"),
+					wait_for_result: z.boolean().default(true),
+				},
+			},
+			async (a) => {
+				try {
+					const data = await callSpacely(env, "/magic-edit", {
+						mode: a.wait_for_result ? "sync" : "async",
+						inputImage: normalizeImageUrl(a.input_image_url),
+						prompt: a.prompt,
+					});
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
+				}
+			},
+		);
+
+		this.server.registerTool(
+			"spacely_clear_room",
+			{
+				title: "Empty the room",
+				description:
+					"Remove all furniture and decor from a room photo, producing a clean empty-room render (useful before auto-furnish or virtual staging).",
+				inputSchema: {
+					input_image_url: z.string().describe("Public URL of the room image"),
+					wait_for_result: z.boolean().default(true),
+				},
+			},
+			async (a) => {
+				try {
+					const data = await callSpacely(env, "/clear-room", {
+						mode: a.wait_for_result ? "sync" : "async",
+						inputImage: normalizeImageUrl(a.input_image_url),
+					});
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
+				}
+			},
+		);
+
+		this.server.registerTool(
+			"spacely_style_transfer",
+			{
+				title: "Style transfer from a reference image",
+				description:
+					"Re-render an input space in the visual style of a reference image (e.g. apply a Pinterest photo's style to your own room).",
+				inputSchema: {
+					input_image_url: z.string().describe("Public URL of your space image"),
+					style_reference_url: z.string().describe("Public URL of the style reference image"),
+					wait_for_result: z.boolean().default(true),
+				},
+			},
+			async (a) => {
+				try {
+					const data = await callSpacely(env, "/style-transfer", {
+						mode: a.wait_for_result ? "sync" : "async",
+						inputImage: normalizeImageUrl(a.input_image_url),
+						styleReference: normalizeImageUrl(a.style_reference_url),
+						speedMode: "standard",
+					});
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
+				}
+			},
+		);
+
+		this.server.registerTool(
+			"spacely_get_generation",
+			{
+				title: "Get generation status / results",
+				description:
+					"Poll an async generation by generationId until status is 'succeeded', then read the output image URLs.",
+				inputSchema: {
+					generation_id: z.string().describe("The generationId returned by a render tool"),
+				},
+			},
+			async (a) => {
+				try {
+					const data = await callSpacely(env, `/${a.generation_id}`, null, "GET");
+					return ok(formatResult(data));
+				} catch (e) {
+					return fail(e);
+				}
+			},
+		);
+
+		this.server.registerTool(
+			"spacely_list_presets",
+			{
+				title: "List available presets",
+				description:
+					"Fetch Spacely's live presets catalog (valid spaces, styles, lighting, colors). Call without arguments for an overview, or pass a dot-path like 'residential.styles' to drill into one section.",
+				inputSchema: {
+					category: z
+						.string()
+						.optional()
+						.describe("Optional dot-path into the presets JSON, e.g. 'exterior' "),
+				},
+			},
+			async (a) => {
+				try {
+					const presets = await getPresets();
+					const target = a.category ? dig(presets, a.category) : presets;
+					if (target === undefined)
+						return ok(`No such category '${a.category}'. Top-level keys: ${summarize(presets)}`);
+					const text = summarize(target).slice(0, 6000);
+					return ok(text);
+				} catch (e) {
+					return fail(e);
+				}
 			},
 		);
 	}
 }
 
-function unauthorized(): Response {
-	return Response.json(
-		{
-			error: "unauthorized",
-			message: "This server requires a valid x-auth-token header.",
-		},
-		{ status: 401 },
-	);
-}
+// ---------- worker entry ----------
 
 export default {
 	fetch(request: Request, env: Env, ctx: ExecutionContext) {
 		const url = new URL(request.url);
 
 		if (url.pathname === "/") {
-			return Response.json({
-				name: SERVER_NAME,
-				version: SERVER_VERSION,
-				description:
-					"Remote MCP server wrapping the Spacely AI Business API: creative render, style transfer, auto furnish, clear room, magic edit.",
-				mcp_endpoint: "/mcp",
-				sse_endpoint: "/sse",
-				auth: env.AUTH_TOKEN ? "x-auth-token header required" : "none",
-				tools: [
-					"creative_render",
-					"style_transfer",
-					"auto_furnish",
-					"clear_room",
-					"magic_edit",
-					"get_generation",
-					"list_presets",
-				],
-				docs: "https://github.com/spacely-ai/spacely-ai-business-api",
-			});
+			return new Response(
+				JSON.stringify({ name: "Spacely ArchViz MCP", endpoint: "/mcp", status: "ok" }),
+				{ headers: { "Content-Type": "application/json" } },
+			);
 		}
 
-		const isMcp = url.pathname === "/mcp";
-		const isSse = url.pathname === "/sse" || url.pathname.startsWith("/sse/");
-		if (isMcp || isSse) {
-			if (env.AUTH_TOKEN && request.headers.get("x-auth-token") !== env.AUTH_TOKEN) {
-				return unauthorized();
+		if (url.pathname === "/mcp") {
+			// Optional shared-secret gate: set AUTH_TOKEN secret, then send
+			// header x-auth-token from the Claude custom-connector settings.
+			const required = (env as { AUTH_TOKEN?: string }).AUTH_TOKEN;
+			if (required && request.headers.get("x-auth-token") !== required) {
+				return new Response("Unauthorized", { status: 401 });
 			}
-			if (isMcp) {
-				return SpacelyArchVizMCP.serve("/mcp").fetch(request, env, ctx);
-			}
-			return SpacelyArchVizMCP.serveSSE("/sse").fetch(request, env, ctx);
+			return SpacelyMCP.serve("/mcp").fetch(request, env, ctx);
 		}
 
 		return new Response("Not found", { status: 404 });
