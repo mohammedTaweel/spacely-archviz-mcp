@@ -1,0 +1,150 @@
+/* ─────────────────────────────────────────────────────────────────────────
+   motion.css — the complete motion vocabulary. Import after tokens.css.
+   Nothing in the project defines a duration or a curve outside this file.
+   ───────────────────────────────────────────────────────────────────────── */
+
+:root {
+  --dur-instant: 100ms;
+  --dur-fast:    150ms;
+  --dur-base:    250ms;
+  --dur-slow:    400ms;
+
+  --ease-out:    cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in:     cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-inout:  cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* ── Interactive feedback ───────────────────────────────────────────────── */
+
+.pressable {
+  transition: transform var(--dur-fast) var(--ease-out),
+              background-color var(--dur-instant) var(--ease-out),
+              box-shadow var(--dur-fast) var(--ease-out);
+}
+.pressable:hover  { transform: translateY(-1px); box-shadow: var(--shadow-md); }
+.pressable:active { transform: translateY(0) scale(0.985); transition-duration: var(--dur-instant); }
+
+/* ── Enter / exit: exit is faster and uses the opposite curve ───────────── */
+
+.fade-scale {
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity var(--dur-base) var(--ease-out),
+              transform var(--dur-base) var(--ease-out),
+              display var(--dur-base) allow-discrete,
+              overlay var(--dur-base) allow-discrete;
+}
+.fade-scale[hidden],
+.fade-scale:not(.is-open) {
+  opacity: 0;
+  transform: scale(0.96);
+  transition-duration: var(--dur-fast);
+  transition-timing-function: var(--ease-in);
+}
+@starting-style {
+  .fade-scale.is-open { opacity: 0; transform: scale(0.96); }
+}
+
+/* ── Dialog & popover ───────────────────────────────────────────────────── */
+
+dialog {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition: opacity var(--dur-base) var(--ease-out),
+              transform var(--dur-base) var(--ease-out),
+              display var(--dur-base) allow-discrete,
+              overlay var(--dur-base) allow-discrete;
+}
+dialog:not([open]) { opacity: 0; transform: scale(0.96) translateY(8px); }
+@starting-style {
+  dialog[open] { opacity: 0; transform: scale(0.96) translateY(8px); }
+}
+
+dialog::backdrop {
+  background: oklch(0.15 0.01 264 / 0.5);
+  backdrop-filter: blur(4px);
+  transition: opacity var(--dur-base) var(--ease-out),
+              display var(--dur-base) allow-discrete,
+              overlay var(--dur-base) allow-discrete;
+  opacity: 1;
+}
+dialog:not([open])::backdrop { opacity: 0; }
+@starting-style { dialog[open]::backdrop { opacity: 0; } }
+
+/* ── Scroll-driven reveal. Content stays visible without the feature. ───── */
+
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .reveal {
+      animation: reveal linear both;
+      animation-timeline: view();
+      animation-range: entry 15% cover 35%;
+    }
+  }
+}
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(24px); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* Reading-progress bar. transform-origin flips with direction. */
+@supports (animation-timeline: scroll()) {
+  .scroll-progress {
+    animation: scroll-grow linear both;
+    animation-timeline: scroll(root block);
+    transform-origin: left center;
+  }
+  [dir="rtl"] .scroll-progress { transform-origin: right center; }
+}
+@keyframes scroll-grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+/* ── Stagger, capped so long lists do not crawl ─────────────────────────── */
+
+.stagger > * { animation-delay: calc(min(var(--i, 0), 8) * 40ms); }
+
+/* ── Page transitions ───────────────────────────────────────────────────── */
+
+@view-transition { navigation: auto; }
+
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-old(root) { animation: vt-out var(--dur-base) var(--ease-in)  both; }
+  ::view-transition-new(root) { animation: vt-in  var(--dur-base) var(--ease-out) both; }
+}
+@keyframes vt-out { to   { opacity: 0; transform: translateY(-8px); } }
+@keyframes vt-in  { from { opacity: 0; transform: translateY(8px);  } }
+
+/* ── Loading: skeleton shimmer, not a spinner ───────────────────────────── */
+
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--bg-subtle) 25%,
+    color-mix(in oklch, var(--bg-subtle), var(--fg) 6%) 50%,
+    var(--bg-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.4s var(--ease-inout) infinite;
+  border-radius: var(--radius-sm);
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+/* ── Reduced motion ─────────────────────────────────────────────────────
+   Blunt net first, then keep meaningful feedback as a cross-fade so state
+   changes are still perceivable. */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .fade-scale, dialog, dialog::backdrop {
+    transition: opacity var(--dur-fast) var(--ease-out) !important;
+    transform: none !important;
+  }
+  .pressable:hover, .pressable:active { transform: none !important; }
+  .skeleton { animation: none !important; background: var(--bg-subtle); }
+}
